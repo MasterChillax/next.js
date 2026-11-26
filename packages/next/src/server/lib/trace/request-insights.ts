@@ -6,8 +6,7 @@ import {
   REQUEST_INSIGHT_REQUEST_SPAN_TYPE,
   type RequestInsight,
   type RequestInsightFetch,
-  type RequestInsightProxyStatus,
-  type RequestInsightRelation,
+  getRequestInsightRelation,
   type RequestInsightSource,
   type RequestInsightSpan,
   type RequestInsightsSnapshot,
@@ -15,10 +14,17 @@ import {
 import {
   isRequestInsightsEnabled,
   setLocalSpanExporter,
+  type LocalSpanParent,
   type SpanStoreRecord,
 } from './span-store'
 import { getLatestPageRequestIds } from '../../../shared/lib/request-insights-summary'
 import { AppRenderSpan } from './constants'
+import {
+  RequestInsightCorrelations,
+  type DebugRequestIdentity,
+  type RequestInsightDebugContext,
+  type RequestInsightIdentity,
+} from './request-insights-correlation'
 export { isRequestInsightsEnabled }
 
 export const REQUEST_INSIGHTS_DISABLED_ERROR =
@@ -34,19 +40,6 @@ const CLIENT_COMPONENT_LOADING_SPAN_TYPE =
   'NextNodeServer.clientComponentLoading'
 
 type RequestInsightsListener = (insight: RequestInsight) => void
-type RequestInsightIdentity = Readonly<{
-  requestId?: string
-  source?: RequestInsightSource
-  proxyStatus?: RequestInsightProxyStatus
-  htmlRequestId?: string
-  route?: string
-  url?: string
-}>
-type RequestInsightStart = RequestInsightIdentity &
-  Readonly<{
-    // Set only for Instant Insights: the request it validated.
-    parentRequestId?: string
-  }>
 
 const REDACTED_VALUE = 'redacted'
 // The scheme can only start a run of scheme characters, so long runs like
@@ -66,6 +59,20 @@ const SAFE_SPAN_ATTRIBUTE_KEYS = new Set([
   'next.route',
   'next.request_insights.omitted_spans',
   'next.rsc',
+  'next.rsc.kind',
+  'next.rsc.render_id',
+  'next.rsc.incomplete_reason',
+  'next.rsc.owner',
+  'next.rsc.component_path',
+  'next.rsc.environment',
+  'next.rsc.observation',
+  'next.rsc.outcome',
+  'next.rsc.observation_partial',
+  'next.rsc.timing',
+  'next.rsc.source.file',
+  'next.rsc.source.line',
+  'next.rsc.source.column',
+  'next.rsc.source.name',
   'next.segment',
   'next.span_category',
   'next.span_name',
@@ -74,7 +81,7 @@ const SAFE_SPAN_ATTRIBUTE_KEYS = new Set([
 class InMemoryRequestInsightsStore {
   // Request ID -> the request an Instant Insights render validates. Rows take
   // their relation from here, so spans and fetches only need the request ID.
-  private readonly activeRequests = new Map<string, RequestInsightStart>()
+  private readonly activeRequests = new Map<string, DebugRequestIdentity>()
   private readonly requests = new Map<string, RequestInsight>()
   private readonly requestTimings = new Map<
     string,
@@ -83,11 +90,21 @@ class InMemoryRequestInsightsStore {
   private readonly requestOrder: string[] = []
   private readonly completedRequestOrder: string[] = []
   private readonly listeners = new Set<RequestInsightsListener>()
+  private readonly correlations = new RequestInsightCorrelations()
+  private readonly debugRequests = new Map<string, RequestInsightDebugContext>()
 
-  startRequest(identity: RequestInsightStart): void {
-    const { requestId } = identity
-    if (!requestId) {
+  startRequest(identity: DebugRequestIdentity): void {
+    if (!identity.requestId) {
       return
+    }
+    const requestId = identity.requestId
+    const context = this.correlations.register({
+      ...identity,
+      requestId: identity.requestId,
+    })
+    if (context) {
+      this.debugRequests.get(requestId)?.release()
+      this.debugRequests.set(requestId, context)
     }
     if (this.requests.get(requestId)?.completedAt === undefined) {
       this.activeRequests.set(requestId, identity)
@@ -245,6 +262,35 @@ class InMemoryRequestInsightsStore {
     }
   }
 
+  getForDebugRequest(debugRequestId: string, htmlRequestId: string) {
+    const context = this.correlations.get(debugRequestId, htmlRequestId)
+    if (!context) return undefined
+    return {
+      ...context,
+      insight: this.requests.get(context.identity.requestId),
+    }
+  }
+
+  setDebugRequestParent(
+    identity: RequestInsightIdentity,
+    parent: LocalSpanParent
+  ) {
+    if (
+      !identity.requestId ||
+      identity.source === 'proxy' ||
+      !parent.traceId ||
+      !parent.spanId
+    )
+      return
+    const context = this.debugRequests.get(identity.requestId)
+    if (context && !context.parent) {
+      context.parent = {
+        traceId: parent.traceId,
+        spanId: parent.spanId,
+      }
+    }
+  }
+
   subscribe(listener: RequestInsightsListener): () => void {
     this.listeners.add(listener)
     return () => {
@@ -258,6 +304,8 @@ class InMemoryRequestInsightsStore {
     this.requestTimings.clear()
     this.requestOrder.length = 0
     this.completedRequestOrder.length = 0
+    for (const context of this.debugRequests.values()) context.release()
+    this.debugRequests.clear()
   }
 
   private updateTiming(
@@ -329,14 +377,10 @@ class InMemoryRequestInsightsStore {
         return
       }
       const start = this.activeRequests.get(requestId)
-      const parentRequestId = start?.parentRequestId
-      // Instant Insights names the request it validated; background work has its own source.
-      const relation: RequestInsightRelation = parentRequestId
-        ? { kind: 'instant-insights', parentRequestId }
-        : {
-            kind: identity.source === 'background' ? 'background' : 'request',
-            source: identity.source ?? 'unknown',
-          }
+      const relation = getRequestInsightRelation({
+        source: identity.source,
+        parentRequestId: start?.parentRequestId,
+      })
       insight = {
         ...relation,
         requestId,
@@ -429,6 +473,8 @@ class InMemoryRequestInsightsStore {
         1
       )
       if (evictedRequestId) {
+        this.debugRequests.get(evictedRequestId)?.release()
+        this.debugRequests.delete(evictedRequestId)
         this.requests.delete(evictedRequestId)
         this.requestTimings.delete(evictedRequestId)
         const completedIndex = this.requestOrder.indexOf(evictedRequestId)
@@ -549,9 +595,29 @@ export function completeRequestInsight(identity: RequestInsightIdentity): void {
   getRequestInsightsStore().completeRequest(identity)
 }
 
-export function startRequestInsight(identity: RequestInsightStart): void {
+export function startRequestInsight(identity: DebugRequestIdentity): void {
   if (isRequestInsightsEnabled()) {
     getRequestInsightsStore().startRequest(identity)
+  }
+}
+
+export function getRequestInsightForDebugRequest(
+  debugRequestId: string,
+  htmlRequestId: string
+) {
+  if (!isRequestInsightsEnabled()) return undefined
+  return getRequestInsightsStore().getForDebugRequest(
+    debugRequestId,
+    htmlRequestId
+  )
+}
+
+export function setRequestInsightRootParent(
+  identity: RequestInsightIdentity | undefined,
+  parent: LocalSpanParent | undefined
+): void {
+  if (isRequestInsightsEnabled() && identity && parent) {
+    getRequestInsightsStore().setDebugRequestParent(identity, parent)
   }
 }
 
