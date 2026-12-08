@@ -6,12 +6,16 @@ import { Binding, TaskChannel, TEXT_ENCODER, TEXT_DECODER } from './taskChannel'
 if (!workerData.hasOwnProperty('bindingPath')) {
   throw new Error('bindingPath not set in loader worker thread')
 }
+if (typeof workerData.creationId !== 'number') {
+  throw new Error('creationId not set in loader worker thread')
+}
 
 const binding: Binding = require(
   /* turbopackIgnore: true */ workerData.bindingPath
 )
 
-binding.workerCreated(workerId)
+// Hands this worker to the request that created it.
+binding.workerCreated(workerData.creationId, workerId)
 
 export const run = async (
   moduleFactory: () => Promise<{
