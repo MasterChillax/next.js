@@ -5,7 +5,7 @@
 
 use anyhow::{Result, bail};
 use async_trait::async_trait;
-use turbo_tasks::{OperationVc, ReadRef, ResolvedVc, Vc};
+use turbo_tasks::{OperationVc, ReadRef, ResolvedVc, ValueDefault, Vc};
 use turbo_tasks_backend::{BackendOptions, TurboTasksBackend, noop_backing_storage};
 use turbo_tasks_fs::{FileSystem, VirtualFileSystem};
 use turbopack_core::{
@@ -13,6 +13,7 @@ use turbopack_core::{
     ident::AssetIdent,
     issue::{CollectibleIssuesExt, IssueFilter},
     module::Module,
+    module_graph::ModuleGraphs,
     output::OutputAssetsReference,
 };
 
@@ -159,7 +160,7 @@ async fn with_issues_operation(op: OperationVc<Failure>) -> Result<Vc<WithIssues
     let failure = op.read_strongly_consistent().await?;
     let issues = op
         .peek_issues()
-        .get_plain_issues(&IssueFilter::everything(), None)
+        .get_plain_issues(&IssueFilter::everything(), ModuleGraphs::value_default())
         .await?
         .iter()
         .map(|issue| issue.title.to_unstyled_string())
