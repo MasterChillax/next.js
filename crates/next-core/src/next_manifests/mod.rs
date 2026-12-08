@@ -44,8 +44,9 @@ pub struct BuildManifest {
     /// page-specific scripts without polluting the shared `rootMainFiles`.
     #[bincode(with = "turbo_bincode::indexmap")]
     pub root_main_files_per_page: FxIndexMap<RcStr, Vec<ResolvedVc<Box<dyn OutputAsset>>>>,
-    /// Per-page inline chunk group bootstrap params, as JSON. Empty when the
-    /// bootstrap is emitted as a per-route chunk instead (e.g. dev).
+    /// Per-page chunk group bootstrap params, as `[chunks, runtimeModuleIds]` JSON tuples, which
+    /// the host passes to the shared runtime. Empty when the bootstrap is emitted as a per-route
+    /// chunk instead (e.g. dev).
     #[bincode(with = "turbo_bincode::indexmap")]
     pub pages_chunk_group_bootstrap_params: FxIndexMap<RcStr, RcJsonRawValue>,
     /// The `globalThis[...]` chunk-loading global the runtime drains.
