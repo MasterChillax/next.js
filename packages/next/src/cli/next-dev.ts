@@ -558,6 +558,9 @@ const nextDev = async (
       serverTelemetrySettings = undefined
       // Pipe output through us so it can be held while the menu is open.
       child = fork(startServerPath, {
+        // When the parent has no console (process managers such as PM2, GUI apps),
+        // Windows would give this worker its own visible console window.
+        windowsHide: true,
         stdio: humanUpgrade ? ['inherit', 'pipe', 'pipe', 'ipc'] : 'inherit',
         execArgv,
         env: {
